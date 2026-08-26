@@ -1,0 +1,2 @@
+# 已合并到项目内，无需再 pip install 外部 MODULAR-RAG。
+# 请改用: pip install -r requirements-rag.txt

@@ -1,0 +1,6 @@
+# MODULAR-RAG 运行时依赖（已 bundled 到本项目 modular_rag/ 目录）
+# 用法: pip install -r requirements-rag.txt
+jieba>=0.42
+markitdown[pdf]>=0.1.0
+# 可选：启用 Cross-Encoder Rerank
+# sentence-transformers>=2.2.0

@@ -1,0 +1,106 @@
+# Modular RAG MCP Server - Configuration
+# This is the main configuration file for the MCP Server.
+# Edit this file to configure LLM, Embedding, VectorStore, and other services.
+
+# =============================================================================
+# LLM Configuration
+# =============================================================================
+llm:
+  provider: "openai"  # Options: openai, azure, ollama, deepseek
+  model: "qwen3.7-plus"
+  # OpenAI-compatible proxy: use base_url, NOT azure_endpoint
+  # (azure_endpoint would force /openai/deployments/... and cause 404 on this proxy)
+  base_url: "https://api.openai-proxy.org/v1"
+  api_key: "sk-ajVDFA0LxqNO70yjni0MIG0dh3zepcTp7WVy6sNtRd0peMd2"
+  temperature: 0.0
+  max_tokens: 4096
+
+# =============================================================================
+# Embedding Configuration
+# =============================================================================
+embedding:
+  provider: "openai"  # Options: openai, azure, ollama
+  model: "text-embedding-ada-002"
+  dimensions: 1536  # text-embedding-ada-002 固定维度 (不传递给API, 仅用于验证)
+  # OpenAI-compatible proxy endpoint (must end with /v1)
+  base_url: "https://api.openai-proxy.org/v1"
+  api_key: "sk-ajVDFA0LxqNO70yjni0MIG0dh3zepcTp7WVy6sNtRd0peMd2"
+
+# =============================================================================
+# Vision LLM Configuration (for Image Captioning)
+# =============================================================================
+vision_llm:
+  enabled: false  # Set to true to enable vision capabilities
+  provider: "openai"  # Options: openai, azure, ollama
+  model: "qwen3.7-plus"  # Options: gpt-4o, gpt-4-vision-preview (OpenAI), llava (Ollama)
+  base_url: "https://api.openai-proxy.org/v1"
+  api_key: "sk-ajVDFA0LxqNO70yjni0MIG0dh3zepcTp7WVy6sNtRd0peMd2"
+  # Ollama-specific settings (if provider is ollama):
+  # base_url: "http://localhost:11434"
+  max_image_size: 2048  # Max dimension (width/height) for image compression
+
+# =============================================================================
+# Vector Store Configuration
+# =============================================================================
+vector_store:
+  provider: "chroma"  # Options: chroma, qdrant, pinecone
+  persist_directory: "./data/db/chroma"
+  collection_name: "knowledge_hub"
+
+# =============================================================================
+# Retrieval Configuration
+# =============================================================================
+retrieval:
+  dense_top_k: 20
+  sparse_top_k: 20
+  fusion_top_k: 10
+  rrf_k: 60  # RRF constant
+
+# =============================================================================
+# Rerank Configuration
+# =============================================================================
+rerank:
+  enabled: true
+  provider: "cross_encoder"  # Options: none, cross_encoder, llm
+  model: "cross-encoder/ms-marco-MiniLM-L-6-v2"
+  top_k: 5
+
+# =============================================================================
+# Evaluation Configuration
+# =============================================================================
+evaluation:
+  enabled: true
+  provider: "ragas"  # Faithfulness LLM-as-Judge; switch back to custom for Hit@5/MRR
+  backends:
+    - "custom"
+    - "ragas"
+  metrics:
+    - "faithfulness"
+
+# =============================================================================
+# Observability Configuration
+# =============================================================================
+observability:
+  log_level: "INFO"  # Options: DEBUG, INFO, WARNING, ERROR
+  trace_enabled: true
+  trace_file: "./logs/traces.jsonl"
+  structured_logging: true
+
+# =============================================================================
+# Ingestion Configuration
+# =============================================================================
+ingestion:
+  chunk_size: 1000
+  chunk_overlap: 200
+  splitter: "recursive"  # Options: recursive, semantic, fixed_length
+  batch_size: 100
+  
+  # Chunk Refiner Configuration (C5)
+  chunk_refiner:
+    use_llm: false  # Disabled for eval ingest speed/cost; rule-based fallback
+    # When use_llm is false or LLM call fails, falls back to rule-based refinement
+  
+  # Metadata Enricher Configuration (C6)
+  metadata_enricher:
+    use_llm: false  # Disabled for eval ingest speed/cost; rule-based fallback
+    # When use_llm is false or LLM call fails, falls back to rule-based enrichment
