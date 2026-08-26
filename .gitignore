@@ -52,3 +52,13 @@ dist/
 build/
 *.pem
 *.key
+
+# Not needed to run the project
+面试题.md
+new面试题.md
+**/代码学习建议.md
+**/该文件夹代码学习建议.md
+demos-travel-planner-agent1/docs/
+demos-travel-planner-agent1/gemini.bat
+demos-travel-planner-agent1/统计代码行.py
+demos-travel-planner-agent1/data/emotion_books/**/*.pdf
