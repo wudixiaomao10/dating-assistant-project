@@ -54,7 +54,6 @@ build/
 *.key
 
 # Not needed to run the project
-deploy/
 面试题.md
 new面试题.md
 **/代码学习建议.md
