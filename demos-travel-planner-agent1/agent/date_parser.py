@@ -7,6 +7,8 @@
 from __future__ import annotations  # 允许在类型提示中使用 date | None 等前向引用写法
 
 from datetime import date, datetime, timedelta, timezone  # 日期/时间处理标准库
+import re
+
 import jionlp as jio  # JioNLP：中文自然语言日期解析库
 
 
@@ -83,3 +85,81 @@ def _resolve_date_with_jionlp(date_text: str) -> date | None:  # 内部：JioNLP
         return date.fromisoformat(first_value[:10])  # 截取前 10 位转为 date 对象
     except ValueError:  # ISO 格式不合法
         return None  # 解析 date 失败
+
+
+_TIME_RANGE_PATTERN = re.compile(
+    r"(\d{1,2}):(\d{2})\s*[-~—–至到]\s*(\d{1,2}):(\d{2})"
+)
+
+
+def _format_hm(hour: int, minute: int) -> str:
+    """格式化为 HH:MM。"""
+    return f"{hour:02d}:{minute:02d}"
+
+
+def _normalize_hm(hour: int, minute: int) -> tuple[int, int]:
+    """校验小时/分钟范围。"""
+    if hour < 0 or hour > 23 or minute < 0 or minute > 59:
+        raise ValueError("时间格式无效")
+    return hour, minute
+
+
+def resolve_time_range_text(time_text: str, *, default_hours: int = 3) -> str:
+    """把自然语言或 24 小时制时间解析为 'HH:MM-HH:MM'。
+
+    支持：
+    - 14:00-18:00 / 14:00到18:00
+    - 下午三点 / 上午10点（单时刻默认延续 default_hours 小时，最晚到 22:00）
+    """
+    text = (time_text or "").strip()
+    if not text:
+        raise ValueError("没有识别到约会时间段，请补充时间，例如「下午三点」或「15:00-18:00」。")
+
+    range_match = _TIME_RANGE_PATTERN.search(text)
+    if range_match:
+        sh, sm, eh, em = (int(range_match.group(i)) for i in range(1, 5))
+        sh, sm = _normalize_hm(sh, sm)
+        eh, em = _normalize_hm(eh, em)
+        if eh * 60 + em <= sh * 60 + sm:
+            raise ValueError("结束时间需晚于开始时间。")
+        return f"{_format_hm(sh, sm)}-{_format_hm(eh, em)}"
+
+    try:
+        base = datetime.now(CHINA_TZ)
+        parsed = jio.parse_time(text, time_base=base.timestamp())
+    except Exception as exc:
+        raise ValueError(
+            "没有识别到约会时间段，请补充时间，例如「下午三点」或「15:00-18:00」。"
+        ) from exc
+
+    if not isinstance(parsed, dict):
+        raise ValueError("没有识别到约会时间段，请换一种更明确的说法。")
+
+    time_values = parsed.get("time")
+    if not isinstance(time_values, (list, tuple)) or not time_values:
+        raise ValueError("没有识别到约会时间段，请换一种更明确的说法。")
+
+    start_raw = str(time_values[0] or "").strip()
+    end_raw = str(time_values[-1] or "").strip() if len(time_values) > 1 else ""
+    if len(start_raw) < 16:
+        raise ValueError("没有识别到约会时间段，请换一种更明确的说法。")
+
+    start_dt = datetime.fromisoformat(start_raw[:19])
+    parsed_type = str(parsed.get("type") or "").strip()
+    if end_raw and len(end_raw) >= 16:
+        end_dt = datetime.fromisoformat(end_raw[:19])
+        span_minutes = int((end_dt - start_dt).total_seconds() // 60)
+        # JioNLP 对单时刻（如「下午三点」）常返回 time_point + 约 1 小时区间。
+        if parsed_type == "time_point" or span_minutes <= 59:
+            end_dt = start_dt + timedelta(hours=default_hours)
+        elif end_dt <= start_dt:
+            end_dt = start_dt + timedelta(hours=default_hours)
+    else:
+        end_dt = start_dt + timedelta(hours=default_hours)
+
+    if end_dt.hour >= 22 and (end_dt.hour > 22 or end_dt.minute > 0):
+        end_dt = end_dt.replace(hour=22, minute=0, second=0, microsecond=0)
+    if end_dt <= start_dt:
+        end_dt = start_dt + timedelta(hours=default_hours)
+
+    return f"{_format_hm(start_dt.hour, start_dt.minute)}-{_format_hm(end_dt.hour, end_dt.minute)}"

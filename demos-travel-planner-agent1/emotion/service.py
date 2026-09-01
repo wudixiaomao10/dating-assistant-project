@@ -111,6 +111,34 @@ class EmotionRagService:  # 情感咨询主服务：路由、RAG、直答、报�
         """构建/重建书籍向量索引，委托给 indexing 子模块。"""
         return build_emotion_indexes(book_name)  # 转发到 emotion.indexing.service.build_indexes
 
+    def predict_rag_route(self, message: str) -> dict[str, Any]:
+        """预测本轮情感咨询是否走 RAG，供统一编排层展示路由意图。"""
+        clean = message.strip()
+        if self._is_report_requested(clean):
+            return {
+                "useRag": False,
+                "label": "恋爱报告生成",
+                "reason": "用户请求生成报告，不走知识库问答",
+            }
+        if not emotion_collection_exists():
+            return {
+                "useRag": False,
+                "label": "直接对话（知识库未就绪）",
+                "reason": "向量索引尚未构建，暂无法检索",
+            }
+        use_rag = bool(self._rag_condition().invoke({"input": clean}))
+        if use_rag:
+            return {
+                "useRag": True,
+                "label": "已启用知识库检索",
+                "reason": "问题需要查询恋爱/关系知识库",
+            }
+        return {
+            "useRag": False,
+            "label": "直接对话（无需检索）",
+            "reason": "寒暄或承接类输入，不查知识库",
+        }
+
     def stream_chat(
         self,
         thread_id: str,
@@ -140,6 +168,14 @@ class EmotionRagService:  # 情感咨询主服务：路由、RAG、直答、报�
 
         yield {"type": "ready"}  # 通知前端：流式响应已开始
         try:
+            rag_info = self.predict_rag_route(clean_message)
+            yield {
+                "type": "rag_route",
+                "useRag": rag_info["useRag"],
+                "label": rag_info["label"],
+                "reason": rag_info.get("reason", ""),
+            }
+
             # 分支一：用户想生成恋爱报告 —— 汇总最近对话，流式生成 Markdown 并转成 PDF。
             if self._is_report_requested(clean_message):  # 关键词命中“生成/下载报告”等
                 history = chat_history(thread_id)  # 获取该会话的 Redis 消息历史对象

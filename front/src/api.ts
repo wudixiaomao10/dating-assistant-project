@@ -66,6 +66,24 @@ export type EmotionStreamEvent =
   | { type: "done" }
   | { type: "error"; message: string };
 
+export type UnifiedChatEvent =
+  | { type: "ready" }
+  | {
+      type: "intent";
+      intent: "date" | "emotion" | "direct";
+      label: string;
+      reason?: string;
+    }
+  | { type: "rag_route"; useRag: boolean; label: string; reason?: string }
+  | { type: "node"; name: string }
+  | { type: "delta"; text: string }
+  | ({ type: "report" } & EmotionReport)
+  | { type: "interrupt"; value: unknown; values?: GraphValues; interrupted: true }
+  | { type: "final"; values: GraphValues; interrupted: false }
+  | { type: "awaiting_date"; interrupted: true }
+  | { type: "done" }
+  | { type: "error"; message: string };
+
 function errorMessage(data: unknown, status: number): string {
   if (data && typeof data === "object" && "detail" in data) {
     const detail = (data as { detail?: unknown }).detail;
@@ -282,6 +300,36 @@ export async function streamEmotionChat(
     throw new Error(t || `Emotion chat failed: ${r.status}`);
   }
   await parseSse<EmotionStreamEvent>(r, onEvent);
+}
+
+export async function createUnifiedThread(): Promise<{ threadId: string }> {
+  const r = await fetch(`${apiBase}/api/chat/threads`, {
+    method: "POST",
+    headers: authHeaders(),
+  });
+  const data = await r.json();
+  if (!r.ok) throw new Error(errorMessage(data, r.status));
+  return data;
+}
+
+/** POST /api/chat/stream: 自动识别意图并流式回复。 */
+export async function streamUnifiedChat(
+  body: { threadId: string; userId?: string; message: string },
+  onEvent: (ev: UnifiedChatEvent) => void,
+  signal?: AbortSignal,
+): Promise<void> {
+  const r = await fetch(`${apiBase}/api/chat/stream`, {
+    method: "POST",
+    headers: authHeaders({ "Content-Type": "application/json" }),
+    body: JSON.stringify(body),
+    signal,
+  });
+
+  if (!r.ok) {
+    const t = await r.text();
+    throw new Error(t || `Unified chat failed: ${r.status}`);
+  }
+  await parseSse<UnifiedChatEvent>(r, onEvent);
 }
 
 /** GET /api/memory/users/{userId}: 查询跨会话长期记忆。 */

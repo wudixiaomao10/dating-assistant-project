@@ -4,7 +4,7 @@
 职责：
 1. 创建 FastAPI 应用；
 2. 配置 CORS（允许前端跨域访问）；
-3. 挂载两个业务路由：情感咨询（emotion）和约会规划（date）。
+3. 挂载业务路由：统一对话（chat）、情感咨询（emotion）、约会规划（date）。
 """
 
 from __future__ import annotations  # 启用延迟注解求值，允许用 str 等前向引用类型
@@ -13,6 +13,7 @@ from fastapi import FastAPI  # FastAPI 框架核心类，用于创建 Web 应用
 from fastapi.middleware.cors import CORSMiddleware  # 跨域资源共享中间件
 
 from api.auth_routes import router as auth_router  # 注册/登录路由
+from api.chat_routes import router as chat_router  # 统一多 Agent 对话路由
 from api.date_routes import router as date_router  # 约会规划相关路由
 from api.emotion_routes import router as emotion_router  # 情感咨询相关路由
 from api.memory_routes import router as memory_router  # 统一长期记忆管理路由
@@ -32,8 +33,9 @@ app.add_middleware(  # 向应用注册中间件，请求会先经过 CORS 再进
 )
 
 
-# 挂载业务路由。每个 router 内部已带好各自的路径前缀（/api/emotion、/api/date）。
+# 挂载业务路由。每个 router 内部已带好各自的路径前缀。
 app.include_router(auth_router)  # 注册认证接口到主应用
+app.include_router(chat_router)  # 注册统一多 Agent 对话接口
 app.include_router(emotion_router)  # 注册情感咨询接口到主应用
 app.include_router(date_router)  # 注册约会规划接口到主应用
 app.include_router(memory_router)  # 注册统一记忆管理接口到主应用

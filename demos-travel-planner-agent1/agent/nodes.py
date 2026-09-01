@@ -27,7 +27,7 @@ from agent.clients import (  # 外部服务客户端
     map_weather_forecast,  # 高德天气预报
     search,  # Tavily 联网搜索
 )  # 外部服务客户端导入结束
-from agent.date_parser import current_date_context, resolve_date_text  # 日期解析工具
+from agent.date_parser import current_date_context, resolve_date_text, resolve_time_range_text  # 日期/时间解析
 from agent.prompts import (  # 各场景的提示词模板
     activity_recommendations_prompt,  # 活动推荐 prompt 工厂
     budget_terms_prompt,  # 低预算判断 prompt
@@ -192,26 +192,99 @@ def _date_area_fields(area: str) -> dict[str, Any] | None:  # 约会地点地理
     }  # 地理编码字段字典
 
 
-def _parse_date_details_from_text(text: str) -> dict[str, Any]:  # 用户一句话 → 结构化约会信息
+def _extract_partial_date_details(text: str) -> dict[str, str]:
+    """从用户消息中尽力抽取地点/日期/时间段，允许字段为空（用于部分识别）。"""
+    cleaned = (text or "").strip()
+    if not cleaned:
+        return {"date_area": "", "date_date": "", "date_time_range": ""}
+    today_date, weekday = current_date_context()
+    prompt = date_details_prompt(text=cleaned, today=today_date.isoformat(), weekday=weekday)
+    try:
+        data = llm.with_structured_output(DateDetailsOutput).invoke(prompt)
+    except Exception:
+        return {"date_area": "", "date_date": "", "date_time_range": ""}
+    return {
+        "date_area": data.date_area.strip(),
+        "date_date": data.date_date.strip(),
+        "date_time_range": data.date_time_range.strip(),
+    }
+
+
+def _date_details_validation_error(
+    *,
+    date_area: str,
+    raw_date: str,
+    range_time: str,
+) -> ValueError:
+    """根据已识别字段生成更具体的追问提示（保留已识别信息）。"""
+    if date_area and not raw_date and not range_time:
+        return ValueError(
+            f"已识别目的地：{date_area}。请补充约会日期和 24 小时制时间段，"
+            "例如「6月18日 14:00-18:00」。"
+        )
+    if date_area and raw_date and not range_time:
+        return ValueError(
+            f"已识别目的地：{date_area}，日期：{raw_date}。请补充约会时间段，"
+            "例如「下午三点」或「15:00-18:00」。"
+        )
+    if date_area and not raw_date and range_time:
+        return ValueError(
+            f"已识别目的地：{date_area}，时间段：{range_time}。请补充约会日期，"
+            "例如「6月18日」或「这周六」。"
+        )
+    if not date_area and (raw_date or range_time):
+        return ValueError(
+            "已识别日期或时间段，但缺少约会地点。请写清楚城市 + 区/商圈/地标，"
+            "例如「海南三亚亚龙湾」。"
+        )
+    return ValueError("没有识别到约会地点、日期或时间段，请重新说明。")
+
+
+def _parse_date_details_from_text(
+    text: str,
+    *,
+    known: dict[str, str] | None = None,
+) -> dict[str, Any]:  # 用户一句话 → 结构化约会信息
     """把用户的一句话解析成结构化约会信息，并补全地理编码与标准日期。
 
-    流程：LLM 抽取地点/日期/时间段 → 地点做地理编码 → 日期做标准化。
+    流程：LLM 抽取地点/日期/时间段 → 与 known 合并 → 地点做地理编码 → 日期做标准化。
     任一步失败都抛出带提示语的 ValueError，让 HITL 节点据此追问用户。
+    known 用于多轮追问时保留上一轮已识别的字段。
     """
-    cleaned = (text or "").strip()  # 清理用户输入
-    if not cleaned:  # 空输入则提示必填信息
-        raise ValueError('请提供约会地点、日期、以及 24 小时制的约会时间段。')  # 必填项缺失
-    today_date, weekday = current_date_context()  # 获取当前中国日期和星期，供 LLM 理解相对日期
-    prompt = date_details_prompt(text=cleaned, today=today_date.isoformat(), weekday=weekday)  # 构造抽取 prompt
-    data = llm.with_structured_output(DateDetailsOutput).invoke(prompt)  # LLM 结构化抽取
-    date_area = data.date_area.strip()  # 抽取的约会地点
-    raw_date = data.date_date.strip()  # 抽取的原始日期表达
-    range_time = data.date_time_range.strip()  # 抽取的时间段
-    if not raw_date or not range_time or not date_area:  # 任一必填字段缺失
-        raise ValueError('没有识别到约会地点、日期或时间段，请重新说明。')  # 抽取不完整
+    known = known or {}
+    cleaned = (text or "").strip()
+    if not cleaned and not any(str(known.get(key) or "").strip() for key in ("date_area", "date_date", "date_time_range")):
+        raise ValueError("请提供约会地点、日期、以及 24 小时制的约会时间段。")
+
+    if cleaned:
+        partial = _extract_partial_date_details(cleaned)
+        date_area = partial["date_area"] or str(known.get("date_area") or "").strip()
+        raw_date = partial["date_date"] or str(known.get("date_date") or "").strip()
+        range_time = partial["date_time_range"] or str(known.get("date_time_range") or "").strip()
+    else:
+        date_area = str(known.get("date_area") or "").strip()
+        raw_date = str(known.get("date_date") or "").strip()
+        range_time = str(known.get("date_time_range") or "").strip()
+
+    time_source = range_time or cleaned
+    if time_source:
+        try:
+            range_time = resolve_time_range_text(time_source)
+        except ValueError:
+            pass
+
+    if not raw_date or not range_time or not date_area:
+        raise _date_details_validation_error(
+            date_area=date_area,
+            raw_date=raw_date,
+            range_time=range_time,
+        )
     area_geo = _date_area_fields(date_area)  # 对地点做地理编码
     if not area_geo:  # 编码失败
-        raise ValueError('这个约会地点暂时无法通过高德地图查到经纬度，请写清楚城市 + 区/商圈/地标。')  # 地理编码失败
+        raise ValueError(
+            f"目的地「{date_area}」暂时无法通过高德地图查到经纬度，"
+            "请写清楚城市 + 区/商圈/地标。"
+        )
     date_date = resolve_date_text(raw_date)  # 把“下周六”等相对日期解析为 ISO 日期
     return {  # 合并地理编码结果与日期/时间段
         **area_geo,  # 展开地理编码字段
@@ -251,8 +324,8 @@ def collect_date_details_hitl(state: DateState) -> dict[str, Any]:  # HITL：收
     """【HITL 节点】收集约会基本信息（地点、日期、时间段）。
 
     通过 interrupt 向用户提问；若解析失败则带着错误提示循环追问，直到拿到有效信息。
+    长期记忆仅注入 LLM 侧 prompt，不拼进 interrupt 展示文案（避免暴露给用户）。
     """
-    memory_block = load_memory_prompt_block(get_user_id())  # 读取跨会话长期记忆
     prompt = (  # 首次向用户展示的引导语（多行字符串，内容即提问文案）
         '先告诉我这次约会的基本信息：\n\n'  # 开场白
         '- 约会地点，请写清楚城市 + 区/商圈/地标\n'  # 地点要求
@@ -260,8 +333,7 @@ def collect_date_details_hitl(state: DateState) -> dict[str, Any]:  # HITL：收
         '- 约会时间段，请用 24 小时制表示\n\n'  # 时间段要求
         '示例：6月18日在杭州西湖区湖滨约会，14:00-18:00。'  # 填写示例
     )  # 引导语组装完成
-    if memory_block:
-        prompt = f"{memory_block}\n\n{prompt}"  # 若有长期记忆，先展示给用户与模型参考
+    known: dict[str, str] = {}  # 多轮追问时累积已识别字段
     while True:  # 解析失败则循环追问，直到成功
         # ── 断点⑥（核心）：interrupt() 在此处暂停整个图 ──
         # 执行到这一行时，LangGraph 会：
@@ -274,13 +346,16 @@ def collect_date_details_hitl(state: DateState) -> dict[str, Any]:  # HITL：收
         # ── 断点⑦：图从此处恢复（即 Command(resume=answer) 触发后的第一行） ──
         # user_reply 的值就是 Command(resume=answer) 里的 answer 字符串。
         try:  # 尝试解析用户回复
-            return _parse_date_details_from_text(str(user_reply))  # 解析成功则返回状态更新字典
+            return _parse_date_details_from_text(str(user_reply), known=known)  # 解析成功则返回状态更新字典
         except ValueError as exc:  # 解析失败，构造下一轮追问提示
-            prompt = (  # 带错误信息的追问文案
-                f"{exc}\n\n"  # 上一轮错误原因
-                '请重新说明约会地点、日期和 24 小时制时间段。'  # 重填指引
-                '日期可以写具体日期，也可以写今天、明天、后天、这周六等相对日期。'  # 日期格式提示
-            )  # 追问 prompt 更新完毕
+            partial = _extract_partial_date_details(str(user_reply))
+            for key, value in partial.items():
+                if value:
+                    known[key] = value
+            prompt = (
+                f"{exc}\n\n"
+                "请补充尚未提供的字段；已识别的信息会在下一轮继续保留。"
+            )
 
 
 def confirm_departure_hitl(state: DateState) -> dict[str, Any]:  # HITL：确认出发地
@@ -341,15 +416,15 @@ def research_weather(state: DateState) -> dict[str, Any]:  # 查天气并生成�
 
 
 def ask_preferences(state: DateState) -> dict[str, Any]:  # HITL：询问约会偏好
-    """【HITL 节点】询问约会偏好，并据此推断低预算搜索关键词。"""
-    memory_block = load_memory_prompt_block(get_user_id())  # 读取跨会话长期记忆
+    """【HITL 节点】询问约会偏好，并据此推断低预算搜索关键词。
+
+    长期记忆在最终整合方案时注入 LLM，不展示在 interrupt 追问里。
+    """
     preference_prompt = (  # 向用户询问偏好的引导语
         '说说你们这次约会的偏好，我会按这些来安排。\n\n'  # 开场白
         '可以包括：氛围（安静/热闹/有仪式感）、预算、餐饮偏好、活动强度、'  # 偏好维度示例
         '是否想拍照、是否需要私密一点、对方忌口或雷区。'  # 更多偏好示例
     )  # 引导语组装完成
-    if memory_block:
-        preference_prompt = f"{memory_block}\n\n{preference_prompt}"  # 注入已知长期偏好
     # ── 断点⑨：第三个 HITL 节点的 interrupt ──
     # 此节点在 confirm_departure_hitl 之后触发，同样会暂停图等待用户回复偏好。
     # 恢复后 reply 拿到用户描述偏好的字符串，交给 _infer_budget_search_terms 判断预算倾向。

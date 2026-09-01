@@ -49,3 +49,11 @@ class EmotionChatRequest(BaseModel):  # 情感咨询流式对话请求体
     threadId: str  # 情感咨询会话 id，用于 Redis 记忆与上下文续接
     userId: str | None = None  # 可选用户 id，用于跨会话长期记忆
     message: str  # 用户当前发送的一句聊天内容
+
+
+class UnifiedChatRequest(BaseModel):  # 统一多 Agent 对话请求体
+    """统一对话请求：自动识别意图并路由到约会 Agent 或情感 RAG。"""
+
+    threadId: str  # 统一会话 id
+    userId: str | None = None  # 可选用户 id，用于跨会话长期记忆
+    message: str  # 用户当前发送的一句聊天内容

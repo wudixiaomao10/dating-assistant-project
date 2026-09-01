@@ -7,6 +7,7 @@ from agent.nodes import (
     _activity_search_terms,
     _date_area_fields,
     _infer_budget_search_terms,
+    _parse_date_details_from_text,
     _parse_departure_from_text,
     _restaurant_search_terms,
     _resolve_departure_with_map,
@@ -170,6 +171,47 @@ class CollectDateDetailsTest(unittest.TestCase):
 
         self.assertEqual(interrupt_mock.call_count, 2)
         self.assertEqual(result["date_area"], "浙江省杭州市西湖区湖滨")
+
+    def test_partial_sanya_message_prompts_for_missing_date_and_time(self) -> None:
+        """只有目的地、缺日期时间时，应明确告知已识别三亚。"""
+        with patch(
+            "agent.nodes._extract_partial_date_details",
+            return_value={
+                "date_area": "海南三亚",
+                "date_date": "",
+                "date_time_range": "",
+            },
+        ):
+            with self.assertRaises(ValueError) as ctx:
+                _parse_date_details_from_text("想去海南三亚玩")
+
+        self.assertIn("已识别目的地：海南三亚", str(ctx.exception))
+        self.assertIn("请补充约会日期", str(ctx.exception))
+
+    def test_known_sanya_and_date_with_chinese_time_parses(self) -> None:
+        """多轮 HITL：已知三亚+下周六，仅补「下午三点」应解析成功。"""
+        known = {"date_area": "海南三亚", "date_date": "下周六"}
+        with (
+            patch(
+                "agent.nodes._extract_partial_date_details",
+                return_value={"date_area": "", "date_date": "", "date_time_range": ""},
+            ),
+            patch(
+                "agent.nodes._date_area_fields",
+                return_value={
+                    "date_area": "海南省三亚市",
+                    "destination_adcode": "460200",
+                    "destination_lat": 18.25,
+                    "destination_lon": 109.5,
+                },
+            ),
+            patch("agent.nodes.resolve_date_text", return_value="2026-09-05"),
+        ):
+            result = _parse_date_details_from_text("下午三点", known=known)
+
+        self.assertEqual(result["date_area"], "海南省三亚市")
+        self.assertEqual(result["date_date"], "2026-09-05")
+        self.assertEqual(result["date_time_range"], "15:00-18:00")
 
 
 class MapAddressValidationTest(unittest.TestCase):

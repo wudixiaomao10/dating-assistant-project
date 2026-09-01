@@ -4,11 +4,13 @@ import {
   apiBase,
   createEmotionThread,
   createThread,
+  createUnifiedThread,
   fetchEmotionThreadMessages,
   invokeRun,
   listEmotionThreads,
   streamPlanRun,
   streamEmotionChat,
+  streamUnifiedChat,
   type AuthResponse,
   type EmotionReport,
   type EmotionStreamEvent,
@@ -16,28 +18,31 @@ import {
   type GraphValues,
   type PlanStreamEvent,
   type RunBody,
+  type UnifiedChatEvent,
 } from "./api";
 import { clearSession, getAuthUser, type AuthUser } from "./auth";
 import { LoginPage } from "./LoginPage";
 import { MarkdownMessage } from "./MarkdownMessage";
+import { stripMemoryBlockFromMessage } from "./messageUtils";
 import { TripOutputCard } from "./TripOutputCard";
 import { resetGuestUserId, resolveUserId, shortId } from "./userId";
 
 type Theme = "dark" | "light";
-type View = "home" | "emotion" | "date" | "login";
+type View = "home" | "emotion" | "date" | "login" | "chat";
 type AuthState = AuthUser | null;
 
 const VIEW_STORAGE_KEY = "dating-assistant-view";
 const EMOTION_THREAD_STORAGE_KEY = "dating-assistant-emotion-thread";
+const UNIFIED_THREAD_STORAGE_KEY = "dating-assistant-unified-thread";
 
 /** 从 localStorage 恢复上次停留的页面，避免刷新后回到首页。 */
 function readStoredView(): View {
   if (typeof localStorage === "undefined") return "home";
   const value = localStorage.getItem(VIEW_STORAGE_KEY);
-  if (value === "emotion" || value === "date" || value === "login" || value === "home") {
+  if (value === "emotion" || value === "date" || value === "login" || value === "home" || value === "chat") {
     return value;
   }
-  return "home";
+  return "chat";
 }
 
 /** 读取上次打开的情感咨询 threadId。 */
@@ -53,6 +58,22 @@ function writeStoredEmotionThreadId(threadId: string | null): void {
     localStorage.setItem(EMOTION_THREAD_STORAGE_KEY, threadId);
   } else {
     localStorage.removeItem(EMOTION_THREAD_STORAGE_KEY);
+  }
+}
+
+/** 读取上次打开的统一对话 threadId。 */
+function readStoredUnifiedThreadId(): string | null {
+  if (typeof localStorage === "undefined") return null;
+  return localStorage.getItem(UNIFIED_THREAD_STORAGE_KEY);
+}
+
+/** 持久化当前统一对话 threadId。 */
+function writeStoredUnifiedThreadId(threadId: string | null): void {
+  if (typeof localStorage === "undefined") return;
+  if (threadId) {
+    localStorage.setItem(UNIFIED_THREAD_STORAGE_KEY, threadId);
+  } else {
+    localStorage.removeItem(UNIFIED_THREAD_STORAGE_KEY);
   }
 }
 
@@ -1157,6 +1178,496 @@ function EmotionCounselingPage({
   );
 }
 
+type UnifiedRow =
+  | { id: string; role: "user"; text: string }
+  | { id: string; role: "assistant"; text: string; report?: EmotionReport }
+  | {
+      id: string;
+      role: "trip_output";
+      weather?: string;
+      travelLeg?: string;
+      activities?: string;
+      restaurants?: string;
+      hotels?: string;
+      agenda?: string;
+    };
+
+function UnifiedChatPage({ onGoLogin }: { onGoLogin: () => void }) {
+  const [theme, setTheme] = useState<Theme>(() => {
+    if (typeof localStorage === "undefined") return "dark";
+    return (localStorage.getItem("date-assistant-theme") as Theme) || "dark";
+  });
+  const [threadId, setThreadId] = useState<string | null>(() => readStoredUnifiedThreadId());
+  const [authUser, setAuthUser] = useState<AuthState>(() => getAuthUser());
+  const [userId, setUserId] = useState(() => resolveUserId());
+  const [rows, setRows] = useState<UnifiedRow[]>([]);
+  const [nodes, setNodes] = useState<string[]>([]);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [input, setInput] = useState("");
+  const [awaitingDateResume, setAwaitingDateResume] = useState(false);
+  const abortRef = useRef<AbortController | null>(null);
+  const initRef = useRef(false);
+
+  const isDark = theme === "dark";
+
+  useEffect(() => {
+    document.documentElement.classList.toggle("dark", theme === "dark");
+    localStorage.setItem("date-assistant-theme", theme);
+  }, [theme]);
+
+  useEffect(() => {
+    writeStoredUnifiedThreadId(threadId);
+  }, [threadId]);
+
+  const appendAssistant = useCallback((text: string) => {
+    const cleaned = stripMemoryBlockFromMessage(text);
+    setRows((r) => {
+      const last = r.at(-1);
+      if (last?.role === "assistant" && last.text === cleaned) return r;
+      return [...r, { id: uid(), role: "assistant", text: cleaned }];
+    });
+  }, []);
+
+  const appendAssistantDelta = useCallback((text: string) => {
+    if (!text) return;
+    setRows((current) => {
+      const next = [...current];
+      const last = next.at(-1);
+      if (last?.role === "assistant") {
+        next[next.length - 1] = { ...last, text: `${last.text}${text}` };
+        return next;
+      }
+      return [...next, { id: uid(), role: "assistant", text }];
+    });
+  }, []);
+
+  const appendUser = useCallback((text: string) => {
+    setRows((r) => [...r, { id: uid(), role: "user", text }]);
+  }, []);
+
+  const mergePlanCard = useCallback((fields: PlanFields) => {
+    if (
+      !fields.weather &&
+      !fields.travelLeg &&
+      !fields.activities &&
+      !fields.restaurants &&
+      !fields.hotels &&
+      !fields.agenda
+    ) {
+      return;
+    }
+    setRows((current) => {
+      const next = [...current];
+      const index = next.findIndex((row) => row.role === "trip_output");
+      if (index === -1) {
+        return [
+          ...next,
+          {
+            id: uid(),
+            role: "trip_output",
+            weather: fields.weather,
+            travelLeg: fields.travelLeg,
+            activities: fields.activities,
+            restaurants: fields.restaurants,
+            hotels: fields.hotels,
+            agenda: fields.agenda,
+          },
+        ];
+      }
+      const row = next[index];
+      if (row.role !== "trip_output") return current;
+      next[index] = {
+        ...row,
+        weather: fields.weather ?? row.weather,
+        travelLeg: fields.travelLeg ?? row.travelLeg,
+        activities: fields.activities ?? row.activities,
+        restaurants: fields.restaurants ?? row.restaurants,
+        hotels: fields.hotels ?? row.hotels,
+        agenda: fields.agenda ?? row.agenda,
+      };
+      return next;
+    });
+  }, []);
+
+  const applyFinalValues = useCallback(
+    (values: GraphValues | undefined) => {
+      mergePlanCard(fieldsFromValues(values));
+      const finalMessage = pickStr(values?.final_message) ?? pickStr(values?.agenda);
+      if (finalMessage) appendAssistant(finalMessage);
+    },
+    [appendAssistant, mergePlanCard],
+  );
+
+  const attachReport = useCallback((report: EmotionReport) => {
+    setRows((current) => {
+      const next = [...current];
+      for (let i = next.length - 1; i >= 0; i -= 1) {
+        const row = next[i];
+        if (row.role === "assistant") {
+          next[i] = { ...row, report };
+          break;
+        }
+      }
+      return next;
+    });
+  }, []);
+
+  const handleLogout = useCallback(() => {
+    clearSession();
+    setAuthUser(null);
+    setUserId(resolveUserId());
+  }, []);
+
+  const handleResetGuest = useCallback(() => {
+    if (authUser) return;
+    setUserId(resetGuestUserId());
+  }, [authUser]);
+
+  const startNewChat = useCallback(async () => {
+    setBusy(true);
+    setError(null);
+    setRows([]);
+    setNodes([]);
+    setAwaitingDateResume(false);
+    setInput("");
+    try {
+      const created = await createUnifiedThread();
+      setThreadId(created.threadId);
+      setRows([
+        {
+          id: uid(),
+          role: "assistant",
+          text: "你好，我是约会与情感助手。你可以直接说想规划约会，或描述情感上的困扰，我会帮你给出建议。",
+        },
+      ]);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (initRef.current) return;
+    initRef.current = true;
+    if (threadId) return;
+    void startNewChat();
+  }, [startNewChat, threadId]);
+
+  const sendMessage = useCallback(async () => {
+    const text = input.trim();
+    if (!text || !threadId || busy) return;
+    appendUser(text);
+    setInput("");
+    setBusy(true);
+    setError(null);
+    setNodes([]);
+    abortRef.current?.abort();
+    abortRef.current = new AbortController();
+
+    try {
+      await streamUnifiedChat(
+        { threadId, userId, message: text },
+        (ev: UnifiedChatEvent) => {
+          if (ev.type === "node") {
+            setNodes((n) => (n.includes(ev.name) ? n : [...n, ev.name]));
+          } else if (ev.type === "delta") {
+            appendAssistantDelta(ev.text);
+          } else if (ev.type === "interrupt") {
+            applyFinalValues(ev.values);
+            appendAssistant(interruptText(ev.value));
+            setAwaitingDateResume(true);
+          } else if (ev.type === "awaiting_date") {
+            setAwaitingDateResume(true);
+          } else if (ev.type === "final") {
+            applyFinalValues(ev.values);
+            setAwaitingDateResume(false);
+          } else if (ev.type === "report") {
+            attachReport({
+              reportId: ev.reportId,
+              downloadUrl: `${apiBase}${ev.downloadUrl}`,
+              filename: ev.filename,
+            });
+          } else if (ev.type === "error") {
+            setError(ev.message);
+          }
+        },
+        abortRef.current.signal,
+      );
+    } catch (e) {
+      if ((e as Error).name !== "AbortError") {
+        setError(e instanceof Error ? e.message : String(e));
+      }
+    } finally {
+      setBusy(false);
+      abortRef.current = null;
+    }
+  }, [
+    appendAssistant,
+    appendAssistantDelta,
+    appendUser,
+    applyFinalValues,
+    attachReport,
+    busy,
+    input,
+    threadId,
+    userId,
+  ]);
+
+  return (
+    <div
+      className={
+        isDark ? "flex h-screen bg-black text-zinc-100" : "flex h-screen bg-zinc-50 text-zinc-900"
+      }
+    >
+      <aside
+        className={
+          isDark
+            ? "flex w-64 shrink-0 flex-col border-r border-zinc-800 bg-[#0b0b0b]"
+            : "flex w-64 shrink-0 flex-col border-r border-zinc-200 bg-white"
+        }
+      >
+        <div className="flex items-center gap-2 border-b border-zinc-800/50 p-4 dark:border-zinc-800">
+          <img src={isDark ? LOGO.dark : LOGO.light} alt="" className="h-8 w-8 object-contain" />
+          <span className="font-semibold tracking-tight">约会助手</span>
+        </div>
+
+        <div className="flex flex-1 flex-col gap-3 p-3">
+          <button
+            type="button"
+            onClick={() => void startNewChat()}
+            disabled={busy}
+            className="rounded-lg bg-blue-600 px-3 py-2.5 text-sm font-medium text-white transition hover:bg-blue-500 disabled:opacity-40"
+          >
+            新建对话
+          </button>
+
+          <p className={isDark ? "px-1 text-xs leading-5 text-zinc-500" : "px-1 text-xs leading-5 text-zinc-500"}>
+            无需手动选模式，直接输入问题即可。我会自动判断是约会规划还是情感咨询，并在需要时查阅知识库。
+          </p>
+
+          <div
+            className={
+              isDark
+                ? "space-y-1 rounded-lg border border-zinc-800 px-3 py-2 text-[10px] text-zinc-500"
+                : "space-y-1 rounded-lg border border-zinc-200 px-3 py-2 text-[10px] text-zinc-500"
+            }
+          >
+            {authUser ? (
+              <p className="text-xs text-zinc-300">已登录：{authUser.username}</p>
+            ) : (
+              <p className="text-xs text-zinc-400">游客模式</p>
+            )}
+            <p className="break-all font-mono">user: {shortId(userId)}...</p>
+            {threadId ? <p className="break-all font-mono">thread: {shortId(threadId)}...</p> : null}
+            {authUser ? (
+              <button
+                type="button"
+                onClick={handleLogout}
+                className={
+                  isDark
+                    ? "text-left text-[10px] text-blue-400 hover:underline"
+                    : "text-left text-[10px] text-blue-600 hover:underline"
+                }
+              >
+                退出登录
+              </button>
+            ) : (
+              <>
+                <button
+                  type="button"
+                  onClick={onGoLogin}
+                  className={
+                    isDark
+                      ? "text-left text-[10px] text-blue-400 hover:underline"
+                      : "text-left text-[10px] text-blue-600 hover:underline"
+                  }
+                >
+                  去登录
+                </button>
+                <button
+                  type="button"
+                  onClick={handleResetGuest}
+                  className={
+                    isDark
+                      ? "block text-left text-[10px] text-zinc-500 hover:underline"
+                      : "block text-left text-[10px] text-zinc-500 hover:underline"
+                  }
+                >
+                  切换游客身份
+                </button>
+              </>
+            )}
+          </div>
+        </div>
+
+        <div
+          className={
+            isDark
+              ? "mt-auto space-y-1 border-t border-zinc-800 p-3 text-xs text-zinc-500"
+              : "mt-auto space-y-1 border-t border-zinc-200 p-3 text-xs text-zinc-500"
+          }
+        >
+          <button
+            type="button"
+            onClick={() => setTheme(isDark ? "light" : "dark")}
+            className={
+              isDark
+                ? "w-full rounded-md px-2 py-1.5 text-left hover:bg-zinc-800"
+                : "w-full rounded-md px-2 py-1.5 text-left hover:bg-zinc-100"
+            }
+          >
+            {isDark ? "浅色模式" : "深色模式"}
+          </button>
+        </div>
+      </aside>
+
+      <main className="flex min-w-0 flex-1 flex-col">
+        <header
+          className={
+            isDark
+              ? "flex items-center justify-between border-b border-zinc-800 px-6 py-3"
+              : "flex items-center justify-between border-b border-zinc-200 px-6 py-3"
+          }
+        >
+          <h1 className="text-sm font-medium text-zinc-400">智能对话</h1>
+          {awaitingDateResume ? (
+            <span className="rounded-full bg-amber-900/40 px-3 py-1 text-xs text-amber-300">
+              约会规划中 · 等待你的回复
+            </span>
+          ) : null}
+        </header>
+
+        <div className="scroll-dark flex-1 overflow-y-auto px-4 py-6 md:px-8">
+          <div className="mx-auto max-w-3xl space-y-5">
+            {rows.map((row) => {
+              if (row.role === "trip_output") {
+                return (
+                  <article key={row.id} className="mr-8 flex justify-start">
+                    <TripOutputCard
+                      isDark={isDark}
+                      weather={row.weather}
+                      travelLeg={row.travelLeg}
+                      activities={row.activities}
+                      restaurants={row.restaurants}
+                      hotels={row.hotels}
+                      agenda={row.agenda}
+                    />
+                  </article>
+                );
+              }
+              return (
+                <article
+                  key={row.id}
+                  className={row.role === "user" ? "ml-8 flex justify-end" : "mr-8 flex justify-start"}
+                >
+                  <div
+                    className={
+                      row.role === "user"
+                        ? "max-w-[90%] rounded-2xl rounded-br-md bg-blue-600 px-4 py-3 text-sm text-white"
+                        : isDark
+                          ? "max-w-[95%] rounded-xl border border-zinc-800 bg-[#121212] px-4 py-4 text-sm text-zinc-200"
+                          : "max-w-[95%] rounded-xl border border-zinc-200 bg-white px-4 py-4 text-sm text-zinc-800"
+                    }
+                  >
+                    {row.role === "user" ? (
+                      row.text
+                    ) : (
+                      <MarkdownMessage isDark={isDark}>{row.text}</MarkdownMessage>
+                    )}
+                    {row.role === "assistant" && row.report ? (
+                      <div className="mt-4 border-t border-zinc-800 pt-3">
+                        <a
+                          href={row.report.downloadUrl}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="inline-flex items-center rounded-md bg-emerald-600 px-3 py-2 text-xs font-medium text-white hover:bg-emerald-500"
+                        >
+                          下载恋爱报告
+                        </a>
+                        <p className="mt-2 break-all text-xs text-zinc-500">{row.report.filename}</p>
+                      </div>
+                    ) : null}
+                  </div>
+                </article>
+              );
+            })}
+
+            {busy && nodes.length > 0 ? (
+              <p className={isDark ? "text-center text-xs text-zinc-500" : "text-center text-xs text-zinc-500"}>
+                约会规划运行中: {nodes.slice(-4).join(" → ")}
+                {nodes.length > 4 ? "…" : ""}
+              </p>
+            ) : null}
+
+            {error ? (
+              <p
+                className={
+                  isDark
+                    ? "rounded-lg border border-red-900/50 bg-red-950/40 px-4 py-3 text-sm text-red-300"
+                    : "rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-800"
+                }
+              >
+                {error}
+              </p>
+            ) : null}
+          </div>
+        </div>
+
+        <div
+          className={
+            isDark
+              ? "border-t border-zinc-800 bg-black px-4 py-4 md:px-8"
+              : "border-t border-zinc-200 bg-zinc-50 px-4 py-4 md:px-8"
+          }
+        >
+          <div className="mx-auto max-w-3xl">
+            <div
+              className={
+                isDark
+                  ? "flex items-center gap-2 rounded-full border border-zinc-700 bg-[#0b0b0b] px-4 py-2 shadow-lg shadow-black/20 focus-within:border-blue-500 focus-within:ring-2 focus-within:ring-blue-500/30"
+                  : "flex items-center gap-2 rounded-full border border-zinc-300 bg-white px-4 py-2 shadow-md focus-within:border-blue-500 focus-within:ring-2 focus-within:ring-blue-500/30"
+              }
+            >
+              <input
+                type="text"
+                value={input}
+                onChange={(e) => setInput(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" && !e.shiftKey) {
+                    e.preventDefault();
+                    void sendMessage();
+                  }
+                }}
+                disabled={!threadId || busy}
+                placeholder={
+                  awaitingDateResume
+                    ? "回复助手的问题以继续约会规划…"
+                    : "描述约会计划或情感困扰…"
+                }
+                className={
+                  isDark
+                    ? "min-h-10 flex-1 bg-transparent text-sm text-zinc-100 outline-none placeholder:text-zinc-600 disabled:opacity-50"
+                    : "min-h-10 flex-1 bg-transparent text-sm text-zinc-900 outline-none placeholder:text-zinc-400 disabled:opacity-50"
+                }
+              />
+              <button
+                type="button"
+                onClick={() => void sendMessage()}
+                disabled={!threadId || busy || !input.trim()}
+                className="rounded-full bg-blue-600 px-4 py-2 text-xs font-medium text-white hover:bg-blue-500 disabled:opacity-40"
+              >
+                发送
+              </button>
+            </div>
+          </div>
+        </div>
+      </main>
+    </div>
+  );
+}
+
 export default function App() {
   const [view, setView] = useState<View>(() => readStoredView());
   const [authUser, setAuthUser] = useState<AuthState>(() => getAuthUser());
@@ -1173,11 +1684,14 @@ export default function App() {
 
   const handleLoginSuccess = useCallback((session: AuthResponse) => {
     setAuthUser({ userId: session.userId, username: session.username });
-    setView("home");
+    setView("chat");
   }, []);
 
   if (view === "login") {
-    return <LoginPage onBack={() => setView("home")} onSuccess={handleLoginSuccess} />;
+    return <LoginPage onBack={() => setView("chat")} onSuccess={handleLoginSuccess} />;
+  }
+  if (view === "chat") {
+    return <UnifiedChatPage onGoLogin={() => setView("login")} />;
   }
   if (view === "date") {
     return (
@@ -1186,7 +1700,7 @@ export default function App() {
   }
   if (view === "emotion") {
     return (
-      <EmotionCounselingPage onBack={() => setView("home")} onGoLogin={() => setView("login")} />
+      <EmotionCounselingPage onBack={() => setView("chat")} onGoLogin={() => setView("login")} />
     );
   }
   return (
